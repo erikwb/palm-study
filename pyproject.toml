@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apple-trackpad"
+version = "0.1.0"
+description = "Decode Apple laptop trackpad HID reports"
+requires-python = ">=3.10"
+readme = "DECODER.md"
+
+[tool.setuptools]
+py-modules = ["apple_trackpad"]

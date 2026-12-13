@@ -4,7 +4,7 @@ A five-minute Christmas trackpad study with 13 exercises for Apple Silicon lapto
 
 ## Take part in the study
 
-Save [palm_study.py](https://raw.githubusercontent.com/erikwb/palm-study/main/palm_study.py) and open a terminal in its folder on your Mac's graphical desktop. Run it as your regular user.
+[Download the study ZIP](https://github.com/erikwb/palm-study/archive/refs/heads/main.zip), extract it, and open a terminal in the extracted folder on your Mac's graphical desktop. Keep `apple_trackpad.py` beside `palm_study.py`. Run as your regular user.
 
 ```sh
 /usr/bin/python3 -I palm_study.py
@@ -12,7 +12,7 @@ Save [palm_study.py](https://raw.githubusercontent.com/erikwb/palm-study/main/pa
 
 Read the notice and press Enter. If Linux restricts trackpad access, the app asks for sudo to open the built-in trackpad read-only. The permission helper exits immediately. Review the script before granting access. Keep other pointing devices still, use the built-in keyboard and stay in the study window. Use the displayed phrase and avoid entering personal text.
 
-1. Read the centered instruction card. Press **Space** for a live preview and **Space** again to return. Move a finger in preview. The dots should follow it. A larger outline represents the approaching tool and the smaller one represents the contact patch. The shapes are illustrative. Amber indicates a controller class of 6 or higher. A pink ring means Linux explicitly reported a palm.
+1. Read the centered instruction card. Press **Space** for a live preview and **Space** again to return. Move a finger in preview. The dots should follow it. Where separate tool size is available, a larger outline represents the approaching tool and the smaller one represents the contact patch. The shapes are illustrative. Amber indicates a controller class of 6 or higher. A pink ring means Linux explicitly reported a palm.
 2. Press **Enter** to start each step. Lift your hands during the countdown and at the final cue. Click anywhere inside the window during the click steps. Keep the pad clear of other fingers during the palm-only exercises.
 3. In **Type as fast as you can**, repeat the displayed line continuously for 30 seconds. Use only the built-in keyboard. Rest your hands naturally without deliberately moving the pointer, tapping, clicking or scrolling. When prompted, lift both hands for two seconds. A quiet trackpad is a valid result.
 4. Between steps, press **R** to redo the previous exercise or **F** to flag unexpected behavior. **Esc** during recording discards the current attempt. Switching windows also interrupts the step.
@@ -22,7 +22,7 @@ The preview and failed attempts stay out of the file. No automatic upload. The r
 
 ## Setup and diagnostics
 
-Use system Python 3.10 or newer with PyGObject, GTK 4, Pycairo and libinput. The collector is a single script. No Python package installation from the internet, build, kernel change or logout is needed on a system with these dependencies.
+Use system Python 3.10 or newer with PyGObject, GTK 4, Pycairo and libinput. The collector loads the local decoder as the desktop user. The isolated permission helper never imports it. No Python package installation from the internet, build, kernel change or logout is needed on a system with these dependencies.
 
 - Arch Linux ARM or Omarchy with missing modules — `sudo pacman -S --needed python python-gobject python-cairo gtk4 libinput`
 - Fedora with missing modules — `sudo dnf install python3 python3-gobject python3-cairo gtk4 libinput`
@@ -30,7 +30,7 @@ Use system Python 3.10 or newer with PyGObject, GTK 4, Pycairo and libinput. The
 - Check access, active axes and available settings without recording a study — `/usr/bin/python3 -I palm_study.py --check`.
 - Choose an existing writable destination with `--output ~/Downloads`. Use a local desktop terminal, not SSH, and keep the window on one display.
 
-The device selector accepts only a single internal Apple SPI Trackpad or Apple MTP multi-touch device with multitouch slots. External Magic Trackpads and generic PC touchpads are outside this study. The controller decoder supports standard MTP 0x75, SPI 0x02 wrapping MTP records and the Neo C1FE layout. With missing hidraw or an unsupported format such as 0x5a the kernel and desktop views can still work. Check for nonzero HID frames and active paths before using a file for controller calibration. The Neo does not report force.
+The device selector accepts only a single internal Apple SPI Trackpad or Apple MTP multi-touch device with multitouch slots. External Magic Trackpads and generic PC touchpads are outside this study. The [standalone Python decoder](DECODER.md) supports standard MTP, SPI, Neo C1FE and two 0x5a layouts (MTP v2 and Trackpad26). The 0x5a tests use synthetic reports. Trackpad26 needs a kernel that forwards its reports to hidraw, such as [Aurora Linux draft #6060](https://github.com/aurora-silicon/linux/pull/6060). The kernel and desktop views can still work without raw data. Check for nonzero HID frames and active paths before using a file for controller calibration. The Neo does not report force.
 
 ## Analyze recordings
 
@@ -59,7 +59,13 @@ Open with `gzip.open(path, "rt")` and `json.load`. Field names are embedded in t
 | `libinput` | Event time from an independent, pad-only libinput context with tap enabled where supported and other settings at defaults. No paired keyboard. This gives a reference without disable-while-typing. Missing libinput is marked by a null reference. |
 | `desktop` | GTK callback time and window-local motion deltas, scroll deltas, or button number and down/up state. The window receives the real desktop's handling. No keyboard events are stored in this stream. |
 
-Standard MTP and SPI report raw y with the opposite sign to evdev. Aurora scales raw contact and tool axes by two for evdev. The analyzer reports unscaled peaks and applies that factor only to the 1600 comparison. This threshold comparison is hypothetical even when a local quirk disables it. The on-screen ellipses apply a minimum marker size for visibility.
+Standard MTP, C1FE and SPI report raw y with the opposite sign to evdev. Aurora scales raw contact and tool axes by two for evdev. For these layouts the analyzer reports unscaled peaks and applies that factor only to the 1600 comparison. C1FE uses zero placeholders for force and orientation. This threshold comparison is hypothetical even when a local quirk disables it. The on-screen ellipses apply a minimum marker size for visibility.
+
+The two 0x5a layouts use hundredths of a millimetre in study rows, with Y increasing upwards. The analyzer uses those sizes directly. Both use zeros for missing tool sizes. MTP v2 uses class -1 and zero orientation to indicate unavailable data. Trackpad26 orientation uses milliradians. The library retains native floating-point values, including velocity. Study rows keep the original 11 integer columns. Group results by `layout` before comparing sizes.
+
+On Trackpad26, `raw_buttons` records the initial button level and changes as `[host_us, level]`. A button-only report leaves contact history alone.
+
+Optional `raw_timing` and `kernel_timing` rows contain host microseconds since trial start, device microseconds since the previous timed sample in that stream, and sequence advance where available. The first sample establishes the baseline. A clock discontinuity can give a null delta. The study saves no absolute device timestamps or sequence numbers. A sequence gap alone cannot establish a lost touch frame.
 
 `device.axes` gives minimum, maximum, resolution, fuzz and flat. `device.dt` lists selected properties actually present on the running multi-touch node. An empty object means none were found there. Null means the node was unavailable. `kernel_id` is a truncated hash of kernel notes when readable. Optional desktop settings are best effort. The installed Neo override flag alone does not mean the rule matched this machine. Effective quirks are queried when the libinput CLI is available.
 

@@ -49,9 +49,12 @@ class StudyTest(unittest.TestCase):
     def test_wire(self):
         for layout, expected in (("mtp", "mtp"), ("neo", "c1fe"), ("spi", "spi")):
             data = frame(layout)
+            # C1FE has no orientation or force. Its reserved words are
+            # deliberately nonzero in this fixture and must stay private.
+            angle, force = (0, 0) if layout == "neo" else (16000, -3)
             self.assertEqual(
                 p.decode(data, layout == "spi"),
-                (expected, 1, [(29, 4, 7, -800, 321, 1111, 740, 16000, 456, 374, -3)]),
+                (expected, 1, [(29, 4, 7, -800, 321, 1111, 740, angle, 456, 374, force)]),
             )
             with self.assertRaises(ValueError):
                 p.decode(data[:-1], layout == "spi")

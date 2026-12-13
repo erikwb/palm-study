@@ -131,7 +131,6 @@ KERNEL = [
 ]
 CODES = (57, 55, 53, 54, 50, 51, 52, 48, 49, 58)
 EVENT = struct.Struct("@llHHi")
-FINGER = struct.Struct("<BBBxhh4xhhhhh4xh2x")
 CLOCK = time.monotonic_ns
 
 
@@ -337,32 +336,59 @@ def metadata(pad, fd):
     }
 
 
+@functools.cache
+def decoder():
+    # Isolated Python omits the script directory from sys.path. Load the
+    # exact sibling only in the recorder, never in the sudo device opener.
+    import importlib.util
+
+    path = Path(__file__).resolve().with_name("apple_trackpad.py")
+    if not path.is_file():
+        raise ValueError(
+            "Keep apple_trackpad.py beside palm_study.py. Extract the whole study ZIP."
+        )
+    spec = importlib.util.spec_from_file_location("apple_trackpad", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.decode
+
+
+FLOAT_LAYOUTS = ("tp26", "mtp_v2")
+
+
+def study_contacts(report):
+    """Project native samples into the study's integer contact rows."""
+    result = []
+    for c in report.contacts:
+        if report.layout not in FLOAT_LAYOUTS:
+            result.append((*c[:7], c.orientation or 0, c.touch_major, c.touch_minor, c.force or 0))
+            continue
+        # Both float formats use micrometres. Save hundredths of a mm,
+        # matching the kernel, with Y still increasing towards the top.
+        result.append(
+            (
+                c.path,
+                c.state,
+                c.class_id if c.class_id is not None else -1,
+                int(c.x / 10),
+                int(c.y / 10),
+                0,
+                0,
+                round(c.orientation * 1000) if c.orientation is not None else 0,
+                int(c.touch_major / 10),
+                int(c.touch_minor / 10),
+                int(c.force),
+            )
+        )
+    return result
+
+
 def decode(buf, spi=False):
-    """Return whitelisted numbers only. SPI wraps the contact report in eight bytes."""
-    if spi:
-        if buf[:1] != b"\x02":
-            return None
-        buf = buf[8:]
-    elif buf[:1] != b"\x75":
+    """Study row adapter for stateless callers. The live reader retains button state."""
+    report = decoder()(buf, spi=spi)
+    if report is None or report.contacts is None:
         return None
-    if len(buf) < 32:
-        raise ValueError("short report")
-    count = buf[22]
-    neo = (
-        buf[2:4] == b"\x20\x04"
-        and int.from_bytes(buf[16:20], "little") == 30 * count
-        and buf[20:22] == b"\x08\0"
-        and len(buf) == 40 + 30 * count
-    )
-    start = 32 if neo else 38
-    if not neo and (
-        len(buf) < start or (len(buf) - start) % 30 or not count <= (len(buf) - start) // 30 <= 16
-    ):
-        raise ValueError("invalid contact section")
-    if count > 16:
-        raise ValueError("too many contacts")
-    contacts = [FINGER.unpack_from(buf, start + 30 * i) for i in range(count)]
-    return ("spi" if spi else "c1fe" if neo else "mtp", buf[23] & 1, contacts)
+    return report.layout, report.button, study_contacts(report)
 
 
 class Slots:
@@ -444,41 +470,83 @@ class Recorder:
         self.start = 0
         self.latest = {"raw": (0, 0, []), "kernel": (0, 0, [])}
         self.slots = Slots()
+        self.raw_button = 0
+        self.kernel_stamp = None
+        self.last_clock = {}
         self.thread = threading.Thread(target=self.run, daemon=True)
 
     def begin(self, step):
         with self.lock:
             self.start = CLOCK() // 1000 * 1000
             self.current = trial(step)
+            self.last_clock.clear()
 
     def finish(self):
         with self.lock:
             saved, self.current = self.current, None
             return saved
 
-    def emit(self, stream, timestamp, button, contacts):
+    def emit(self, stream, timestamp, button, contacts, device_us=None, seq=None, layout=None):
         with self.lock:
-            self.latest[stream] = (timestamp, button, contacts)
+            if contacts is not None:
+                self.latest[stream] = (timestamp, button, contacts)
             t = (timestamp - self.start) // 1000
             if self.current and 0 <= t < self.current["duration_s"] * 1000000:
+                if stream == "raw" and layout:
+                    self.current["layout"] = layout
+                    if layout == "tp26":
+                        # Button-only reports must neither end nor repeat paths.
+                        levels = self.current.setdefault("raw_buttons", [])
+                        if not levels or levels[-1][1] != button:
+                            levels.append([t, button])
+                if contacts is None:
+                    return
                 self.current[stream].append([t, button, contacts])
+                if device_us is not None:
+                    # Save only per-trial deltas. Never persist absolute device
+                    # uptime or sequence numbers. A reset breaks the time series.
+                    previous = self.last_clock.get(stream)
+                    self.last_clock[stream] = (device_us, seq)
+                    if previous is not None:
+                        delta = device_us - previous[0]
+                        if stream == "kernel":
+                            delta &= 0xFFFFFFFF
+                        distance = None if seq is None else (seq - previous[1]) & 0xFFFF
+                        if not 0 <= delta <= self.current["duration_s"] * 1000000:
+                            delta = distance = None
+                        self.current.setdefault(stream + "_timing", []).append([t, delta, distance])
 
     def consume(self, fd, data, now):
         if fd == self.fds[0]:
             for sec, us, typ, code, v in EVENT.iter_unpack(data):
+                if typ == 4 and code == 5:  # EV_MSC / MSC_TIMESTAMP
+                    self.kernel_stamp = v & 0xFFFFFFFF
                 frame = self.slots.feed(typ, code, v)
                 if frame is not None:
-                    self.emit("kernel", (sec * 1000000 + us) * 1000, *frame)
+                    self.emit("kernel", (sec * 1000000 + us) * 1000, *frame, self.kernel_stamp)
+                    self.kernel_stamp = None
             return
         try:
-            frame = decode(data, self.meta["bus"] == "spi")
+            frame = decoder()(data, spi=self.meta["bus"] == "spi")
         except ValueError:
             frame, issue = None, "malformed"
         else:
             issue = "other_reports"
         if frame:
-            self.layout = frame[0]
-            self.emit("raw", now, *frame[1:])
+            if frame.button is not None:
+                self.raw_button = frame.button
+            contacts = None if frame.contacts is None else study_contacts(frame)
+            if contacts is not None:
+                self.layout = frame.layout
+            self.emit(
+                "raw",
+                now,
+                self.raw_button,
+                contacts,
+                frame.timestamp_us,
+                frame.sequence,
+                layout=frame.layout,
+            )
         else:
             with self.lock:
                 if self.current:
@@ -622,13 +690,20 @@ def summarize(sample):
         stats[name + "_presses"] = sum(
             b and (not i or not frames[i - 1][1]) for i, (_, b, _) in enumerate(frames)
         )
+    if "raw_buttons" in sample:
+        stats["raw_presses"] = sum(level == 1 for _, level in sample["raw_buttons"])
     stats["kernel_palm_frames"] = sum(
         any(p[2] == 2 for p in points) for _, _, points in sample["kernel"]
     )
     points = [p for _, _, ps in sample["raw"] for p in ps if p[1] in (3, 4)]
-    stats["classes"] = dict(collections.Counter(p[2] for p in points))
+    stats["classes"] = dict(collections.Counter(p[2] for p in points if p[2] >= 0))
     for i in (5, 8, 10):
         stats["max_" + RAW[i]] = max((p[i] for p in points), default=None)
+
+    if sample.get("layout") in FLOAT_LAYOUTS:
+        stats["max_tool_major"] = None
+    if sample.get("layout") == "c1fe":
+        stats["max_force"] = None
 
     def output_stats(name, rows):
         stats[name + "_clicks"] = sum(e[1] == "button" and e[3] == 1 for e in rows)
@@ -1104,6 +1179,8 @@ def field(c, ui, now):
     using_raw = rec.layout is not None
     stamp, _, points = raw if using_raw else kernel
 
+    floating = rec.layout in FLOAT_LAYOUTS
+
     def xy(p, is_raw):
         return left + (p[3] - x0) * sx, top + ((-p[4] if is_raw else p[4]) - y0) * sy
 
@@ -1129,14 +1206,19 @@ def field(c, ui, now):
         if using_raw and p[1] in (0, 7):
             continue
         color = MINT if not using_raw or p[1] in (3, 4) else MUTED
-        if using_raw and p[2] >= 6:
+        if using_raw and (p[2] == 7 if floating else p[2] >= 6):
             color = AMBER
         glow(c, x, y, 92, color, 0.22)
         c.save()
         c.translate(x, y)
-        c.rotate((16384 - p[7] if using_raw else p[7]) * math.pi / 32768)
+        if using_raw and rec.layout == "tp26":
+            c.rotate(p[7] / 1000 - math.pi / 2)
+        elif not using_raw or rec.layout not in ("mtp_v2", "c1fe"):
+            c.rotate((16384 - p[7] if using_raw else p[7]) * math.pi / 32768)
         for idx, alpha in ((5, 0.10), (8, 0.36)):
-            scale = 1 if using_raw else 0.5
+            if using_raw and floating and idx == 5:
+                continue
+            scale = 1 if using_raw and not floating else 0.5
             a = max(5, abs(p[idx]) * scale * sx)
             b = max(4, abs(p[idx + 1]) * scale * sy)
             c.save()
@@ -1151,7 +1233,11 @@ def field(c, ui, now):
             c.stroke()
         c.restore()
         dot(c, x, y, 4, TEXT)
-        tag = f"ID {p[0]}   C{p[2]}  S{p[1]}" if using_raw else f"SLOT {p[0]}"
+        if using_raw:
+            cls = f"   C{p[2]}" if p[2] >= 0 else ""
+            tag = f"ID {p[0]}{cls}  S{p[1]}"
+        else:
+            tag = f"SLOT {p[0]}"
         tx, ty = (
             max(left + 8, min(x + 16, left + w - 135)),
             max(top + 27, min(y - 17, top + h - 12)),
@@ -1186,7 +1272,7 @@ def gauges(c, ui):
     rec, meta = ui.rec, ui.rec.meta
     raw = [p for p in rec.latest["raw"][2] if p[1] not in (0, 7)]
     points = raw if rec.layout else rec.latest["kernel"][2]
-    p = max(points, key=lambda v: v[5], default=None)
+    p = max(points, key=lambda v: v[5] or v[8], default=None)
     box(c, 831, 256, 395, 421, 21, "0d2c2b", "31544c")
     label(c, 856, 293, "LARGEST CONTACT", 15, MUTED, True, True)
     label(c, 1200, 293, f"{len(points)} detected", 15, MINT, True, align=1)
@@ -1202,7 +1288,20 @@ def gauges(c, ui):
             6: "Linger",
             7: "Gone",
         }
-        desc = f"Class {p[2]}   /   {phase.get(p[1], 'State ' + str(p[1]))}"
+        if rec.layout == "tp26":
+            phase = {1: "Start", 2: "Settling", 3: "Settling", 4: "Touch", 5: "Lifting"}
+        elif rec.layout == "mtp_v2":
+            phase = {
+                1: "Start",
+                2: "Approach",
+                3: "Approach",
+                4: "Touch",
+                5: "Lifting",
+                6: "Lifting",
+            }
+        desc = phase.get(p[1], "State " + str(p[1]))
+        if p[2] >= 0:
+            desc = f"Class {p[2]}   /   {desc}"
     elif p:
         desc = "Kernel palm" if p[2] == 2 else "Kernel finger"
     label(c, 856, 333, desc, 23, TEXT, True, limit=337)
@@ -1211,6 +1310,8 @@ def gauges(c, ui):
     ):
         yy = 373 + 47 * j
         value = p[idx] if p and (idx != 10 or "pressure" in meta["axes"]) else None
+        if idx == 5 and rec.layout in FLOAT_LAYOUTS:
+            value = None
         label(c, 856, yy, key, 16, MUTED)
         label(c, 1200, yy, value if value is not None else "—", 17, col, True, True, 1)
         line(c, 857, yy + 12, 1198, yy + 12, "24453e", 5)
@@ -1688,6 +1789,7 @@ def main():
     if args.demo:
         window(Study(Recorder(demo_meta(), []), args.output, True))
         return
+    decoder()
     pad = discover()
     if not args.check:
         print("""

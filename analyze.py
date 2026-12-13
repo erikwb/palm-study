@@ -42,7 +42,7 @@ def contact(seq):
         return None
     peak_tool = max(p[5] for _, p in touches)
     peak_touch = max(max(p[8], p[9]) for _, p in touches)
-    classes = sorted({p[2] for _, p in touches})
+    classes = sorted({p[2] for _, p in touches if p[2] >= 0})
     first7 = next((t for t, p in touches if p[2] == 7), None)
     twice = any(
         a[2] == b[2] == 7 and a[1] in (3, 4) and b[1] in (3, 4) and a[8] > 0 and b[8] > 0
@@ -100,8 +100,11 @@ def rows(doc, run):
             if task in ("typing", "typing_rest", "mixed")
             else "intentional"
         )
+        layout = sample.get("layout", meta.get("layout"))
+        floating = layout in ("tp26", "mtp_v2")
         stats = {
             "study": run,
+            "layout": layout if layout in ("mtp", "spi", "c1fe", "tp26", "mtp_v2") else None,
             "board": meta["board"],
             "kernel_id": meta.get("kernel_id"),
             "pid": "0x" + meta["product"],
@@ -120,11 +123,17 @@ def rows(doc, run):
             "class7_delay_p50_ms": percentile(
                 [c["delay_ms"] for c in contacts if c["class7"]], 0.5
             ),
-            "touch_gt_1600_paths": sum(2 * c["touch"] > 1600 for c in contacts),
+            "touch_gt_1600_paths": sum(
+                (1 if floating else 2) * c["touch"] > 1600 for c in contacts
+            ),
         }
+        if layout == "mtp_v2":
+            stats["class7_paths"] = stats["two_class7_paths"] = None
         for field in ("tool", "touch", "force"):
             peaks = [c[field] for c in contacts]
-            if field == "force" and "pressure" not in meta["axes"]:
+            if (field == "tool" and floating) or (
+                field == "force" and ("pressure" not in meta["axes"] or layout == "c1fe")
+            ):
                 peaks = []
             for q in (5, 50, 95, 100):
                 stats[f"{field}_peak_p{q}"] = percentile(peaks, q / 100)
@@ -144,7 +153,7 @@ def rows(doc, run):
             missing = (
                 (k.startswith("libinput") and not meta["reference"])
                 or (k == "kernel_palm_frames" and "tool" not in meta["axes"])
-                or (k == "raw_presses" and not z["raw_frames"])
+                or (k == "raw_presses" and not z["raw_frames"] and not sample.get("raw_buttons"))
             )
             stats[k] = None if missing else z[k]
         for k in (
