@@ -1,0 +1,10 @@
+# Volunteer recordings and local analysis
+*.json.gz
+*.csv
+recordings/
+
+# Local packages and Python files
+*.zip
+__pycache__/
+*.py[cod]
+.venv/
